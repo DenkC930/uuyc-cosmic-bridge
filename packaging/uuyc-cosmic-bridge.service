@@ -1,0 +1,13 @@
+[Unit]
+Description=GNOME Mutter to COSMIC D-Bus Bridge for NetEase UU Remote (uuyc)
+PartOf=graphical-session.target
+After=graphical-session.target xdg-desktop-portal-cosmic.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/uuyc-cosmic-bridge/mutter_cosmic_bridge.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
