@@ -95,6 +95,8 @@ REMOTE_DESKTOP_SESSION_XML = """
       <arg name="state" type="b" direction="in"/>
     </method>
     <property name="SessionId" type="s" access="read"/>
+    <property name="CapsLockState" type="b" access="read"/>
+    <property name="NumLockState" type="b" access="read"/>
     <signal name="Closed"/>
   </interface>
 </node>
@@ -555,8 +557,14 @@ class MutterBridge:
 
     def _handle_rd_sess_get_prop(self, conn, sender, path, iface, prop):
         sess = self.rd_sessions.get(path)
-        if prop == "SessionId" and sess:
+        if not sess:
+            return None
+        if prop == "SessionId":
             return GLib.Variant("s", sess["id"])
+        if prop == "CapsLockState":
+            return GLib.Variant("b", self.uinput.get_caps_lock())
+        if prop == "NumLockState":
+            return GLib.Variant("b", self.uinput.get_num_lock())
         return None
 
     def _find_stream(self, stream_ref: str) -> dict | None:

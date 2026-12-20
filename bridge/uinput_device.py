@@ -1,15 +1,23 @@
 """Direct /dev/uinput virtual keyboard + absolute/relative mouse helper (zero sudo)."""
 import fcntl
+import glob
 import os
+import select
 import struct
+import threading
 import time
 
 EV_SYN = 0x00
 EV_KEY = 0x01
 EV_REL = 0x02
 EV_ABS = 0x03
+EV_LED = 0x11
 
 SYN_REPORT = 0
+
+LED_NUML = 0x00
+LED_CAPSL = 0x01
+LED_SCROLLL = 0x02
 
 REL_X = 0x00
 REL_Y = 0x01
@@ -38,10 +46,12 @@ UI_SET_EVBIT = 0x40045564     # _IOW('U', 100, int)
 UI_SET_KEYBIT = 0x40045565    # _IOW('U', 101, int)
 UI_SET_RELBIT = 0x40045566    # _IOW('U', 102, int)
 UI_SET_ABSBIT = 0x40045567    # _IOW('U', 103, int)
+UI_SET_LEDBIT = 0x40045569    # _IOW('U', 105, int)
 UI_SET_PROPBIT = 0x4004556E   # _IOW('U', 110, int)
 
 INPUT_PROP_DIRECT = 0x01
 ABS_MAX = 65535
+INPUT_EVENT_SIZE = struct.calcsize("llHHi")
 
 
 def _pack_event(ev_type: int, code: int, value: int) -> bytes:
@@ -74,6 +84,13 @@ class UInputController:
         self._wheel_acc_x = 0.0
         self._wheel_acc_y = 0.0
         self._last_open_attempt = 0.0
+        self._caps_lock = False
+        self._num_lock = False
+        self._led_seen_caps = False
+        self._led_seen_num = False
+        self._led_stop = threading.Event()
+        self._led_thread: threading.Thread | None = None
+        self._init_leds_from_sysfs()
         self._open_devices()
 
     def ensure_open(self) -> bool:
@@ -86,14 +103,83 @@ class UInputController:
         self._open_devices()
         return self.kbd_fd is not None
 
+    @staticmethod
+    def _read_sysfs_led(suffix: str) -> bool | None:
+        paths = sorted(glob.glob(f"/sys/class/leds/*::{suffix}/brightness"))
+        if not paths:
+            return None
+        for p in paths:
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    if int(f.read().strip()) > 0:
+                        return True
+            except (OSError, ValueError):
+                continue
+        return False
+
+    def _init_leds_from_sysfs(self) -> None:
+        caps = self._read_sysfs_led("capslock")
+        num = self._read_sysfs_led("numlock")
+        if caps is not None:
+            self._caps_lock = caps
+        if num is not None:
+            self._num_lock = num
+
+    def _start_led_reader(self) -> None:
+        if self.kbd_fd is None:
+            return
+        self._led_stop.clear()
+        fd = self.kbd_fd
+
+        def _loop() -> None:
+            while not self._led_stop.is_set() and self.kbd_fd == fd:
+                try:
+                    rlist, _, _ = select.select([fd], [], [], 0.5)
+                    if not rlist:
+                        continue
+                    data = os.read(fd, INPUT_EVENT_SIZE * 16)
+                    if not data:
+                        break
+                    for off in range(0, len(data) - (len(data) % INPUT_EVENT_SIZE), INPUT_EVENT_SIZE):
+                        _sec, _usec, ev_type, code, value = struct.unpack_from("llHHi", data, off)
+                        if ev_type == EV_LED:
+                            if code == LED_CAPSL:
+                                self._caps_lock = bool(value)
+                                self._led_seen_caps = True
+                            elif code == LED_NUML:
+                                self._num_lock = bool(value)
+                                self._led_seen_num = True
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    break
+
+        self._led_thread = threading.Thread(target=_loop, daemon=True)
+        self._led_thread.start()
+
+    def get_caps_lock(self) -> bool:
+        if not self._led_seen_caps:
+            val = self._read_sysfs_led("capslock")
+            if val is not None:
+                self._caps_lock = val
+        return self._caps_lock
+
+    def get_num_lock(self) -> bool:
+        if not self._led_seen_num:
+            val = self._read_sysfs_led("numlock")
+            if val is not None:
+                self._num_lock = val
+        return self._num_lock
+
     def _open_devices(self) -> None:
         self._last_open_attempt = time.monotonic()
         try:
             self.kbd_fd = self._create_keyboard()
             self.abs_fd = self._create_abs_pointer()
             self.rel_fd = self._create_rel_pointer()
+            self._start_led_reader()
             time.sleep(0.1)
-            self._log("uinput devices ready (virtual keyboard + abs/rel mouse)")
+            self._log("uinput devices ready (virtual keyboard + abs/rel mouse + LED sync)")
         except PermissionError:
             self._log(
                 "ERROR: Permission denied opening /dev/uinput. "
@@ -107,10 +193,13 @@ class UInputController:
 
     @staticmethod
     def _create_keyboard() -> int:
-        fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fd = os.open("/dev/uinput", os.O_RDWR | os.O_NONBLOCK)
         fcntl.ioctl(fd, UI_SET_EVBIT, EV_KEY)
+        fcntl.ioctl(fd, UI_SET_EVBIT, EV_LED)
         for code in range(1, 249):
             fcntl.ioctl(fd, UI_SET_KEYBIT, code)
+        for led in (LED_NUML, LED_CAPSL, LED_SCROLLL):
+            fcntl.ioctl(fd, UI_SET_LEDBIT, led)
         _setup_device(fd, "uuyc-cosmic-keyboard", 0x0001)
         return fd
 
@@ -213,6 +302,7 @@ class UInputController:
             _write_events(self.kbd_fd, [(EV_KEY, c, 1 if pressed else 0)])
 
     def close(self) -> None:
+        self._led_stop.set()
         for attr in ("kbd_fd", "abs_fd", "rel_fd"):
             fd = getattr(self, attr, None)
             if fd is not None:
