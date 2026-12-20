@@ -120,6 +120,19 @@ sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
 systemctl --user restart uuyc-cosmic-bridge.service
 ```
 
+### CapsLock / NumLock 不同步、卡在大写或按一下就失效
+本桥接已实现 `CapsLockState` / `NumLockState` D-Bus 属性（通过虚拟键盘 `EV_LED` 与 `/sys/class/leds` 同步），`uuyc_server` 可以正常下发锁定键切换。
+
+但如果被控端同时运行 **`fcitx5`**（或其他通过 `zwp_virtual_keyboard_v1` 更新 keymap 的输入法），可能会遇到 **`cosmic-comp` 的已知上游 Bug（[`pop-os/cosmic-comp#3176`](https://github.com/pop-os/cosmic-comp/issues/3176) / `Smithay#2221`）**：
+- `cosmic-comp` 在重建虚拟键盘 XKB 状态时未保留锁定修饰键（CapsLock / NumLock），导致：
+  - 切换输入法后 CapsLock 被强制重置为小写；
+  - CapsLock 变为大写后可能反弹卡住（`1 → 0 → 1`）；
+  - NumLock 开启后输入一个数字即被清零失效。
+- **临时规避**：
+  - 使用 `Shift + 字母` 输入大写、主键盘上方数字键输入数字；
+  - 或在无需中文输入时临时退出 `fcitx5`（`pkill fcitx5`，恢复时运行 `fcitx5 -d`）；
+  - **根治**：升级包含 `cosmic-comp#3176` 修复的 `cosmic-comp` 版本。
+
 ### 更新网易 UU 远程（`uuyc`）之后失效
 如果官方包更新覆盖了 systemd drop-in，重新执行一次 `./install.sh` 即可恢复。
 
