@@ -303,11 +303,18 @@ class UInputController:
 
     def close(self) -> None:
         self._led_stop.set()
+        thread = self._led_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        self._led_thread = None
         for attr in ("kbd_fd", "abs_fd", "rel_fd"):
             fd = getattr(self, attr, None)
             if fd is not None:
                 try:
                     fcntl.ioctl(fd, UI_DEV_DESTROY)
+                except OSError:
+                    pass
+                try:
                     os.close(fd)
                 except OSError:
                     pass

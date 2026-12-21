@@ -215,6 +215,22 @@ fi
 if [[ "$UUYC_INSTALLED" -eq 1 ]]; then
     if systemctl is-active --quiet uuyc.service; then
         ok "uuyc.service: active"
+        SERVER_PID="$(pgrep -x uuyc_server | head -n 1 || true)"
+        if [[ -n "$SERVER_PID" ]]; then
+            SERVER_ENV="$(sudo sh -c "tr '\0' '\n' < /proc/${SERVER_PID}/environ" 2>/dev/null || true)"
+            if grep -q '^WAYLAND_DISPLAY=wayland-uuyc$' <<< "$SERVER_ENV"; then
+                ok "uuyc_server WAYLAND_DISPLAY=wayland-uuyc 已生效 (PID=${SERVER_PID})"
+            else
+                warn "未在 uuyc_server 环境中检测到 WAYLAND_DISPLAY=wayland-uuyc (PID=${SERVER_PID})"
+                PASS=0
+            fi
+            if grep -q 'pw_format_shim\.so' <<< "$SERVER_ENV"; then
+                ok "uuyc_server pw_format_shim.so 已注入 (PID=${SERVER_PID})"
+            else
+                warn "未在 uuyc_server 环境中检测到 pw_format_shim.so (PID=${SERVER_PID})"
+                PASS=0
+            fi
+        fi
     else
         error "uuyc.service 未运行"
         PASS=0

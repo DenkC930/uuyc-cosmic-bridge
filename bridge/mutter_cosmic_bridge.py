@@ -409,10 +409,10 @@ class MutterBridge:
         self.rd_by_id: dict[str, str] = {}
         self.sc_sessions: dict[str, dict] = {}
         self.sc_streams: dict[str, dict] = {}
-        self._keepawake_until = 0.0
         self._last_input_at = 0.0
-        self._keepawake_timer_id = 0
         self._logged_abs = False
+        self._last_topology: list[tuple] | None = None
+        self._portal_watch_id = 0
 
         self.dc_info = Gio.DBusNodeInfo.new_for_xml(DISPLAY_CONFIG_XML).interfaces[0]
         self.rd_info = Gio.DBusNodeInfo.new_for_xml(REMOTE_DESKTOP_XML).interfaces[0]
@@ -422,6 +422,7 @@ class MutterBridge:
         self.sc_stream_info = Gio.DBusNodeInfo.new_for_xml(SCREENCAST_STREAM_XML).interfaces[0]
 
         self._register_root_objects()
+        self._watch_portal_owner()
 
     def _register_root_objects(self) -> None:
         self.conn.register_object(
@@ -450,28 +451,86 @@ class MutterBridge:
         self.counter += 1
         return self.counter
 
-    def _arm_wake_keepalive(self, seconds: float = 45.0) -> None:
-        self._keepawake_until = max(self._keepawake_until, time.monotonic() + seconds)
-        self.uinput.nudge_wake()
-        if not self._keepawake_timer_id:
-            self._keepawake_timer_id = GLib.timeout_add_seconds(3, self._on_keepawake_tick)
+    def _watch_portal_owner(self) -> None:
+        def _on_owner_changed(_conn, _sender, _path, _iface, _signal, params) -> None:
+            name, old_owner, new_owner = params.unpack()
+            if name == PortalScreenCastSession.IMPL_BUS and old_owner and old_owner != new_owner:
+                log(f"Portal owner changed ({old_owner} -> {new_owner or 'none'}); invalidating cached sessions")
+                self.invalidate_all_sessions("portal-owner-changed")
 
-    def _on_keepawake_tick(self) -> bool:
-        now = time.monotonic()
-        if now >= self._keepawake_until or not self.rd_sessions:
-            self._keepawake_timer_id = 0
-            return False
-        if now - self._last_input_at >= 2.5:
-            self.uinput.nudge_wake()
-        return True
+        self._portal_watch_id = self.conn.signal_subscribe(
+            "org.freedesktop.DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            "/org/freedesktop/DBus",
+            PortalScreenCastSession.IMPL_BUS,
+            Gio.DBusSignalFlags.NONE,
+            _on_owner_changed,
+        )
+
+    @staticmethod
+    def _is_pipewire_node_alive(node_id: int | None) -> bool:
+        if node_id is None:
+            return True
+        try:
+            rc = subprocess.call(
+                ["pw-cli", "info", str(int(node_id))],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            return rc == 0
+        except Exception:
+            return True
+
+    def invalidate_all_sessions(self, reason: str) -> None:
+        if not self.rd_sessions and not self.sc_sessions and not self.sc_streams:
+            return
+        log(f"Invalidating cached remote sessions ({reason})")
+        for sc_path in list(self.sc_sessions.keys()):
+            self._stop_sc_session(sc_path)
+        for st_path in list(self.sc_streams.keys()):
+            self._stop_stream(st_path)
+        for rd_path in list(self.rd_sessions.keys()):
+            self._close_rd_session(rd_path)
+
+    def _prune_stale_streams(self, reason: str) -> None:
+        for st_path in list(self.sc_streams.keys()):
+            st = self.sc_streams.get(st_path)
+            if not st:
+                continue
+            node_id = st.get("node_id")
+            if node_id is not None and not self._is_pipewire_node_alive(node_id):
+                log(f"PipeWire node {node_id} disappeared ({reason}); closing stale stream {st_path}")
+                sess_path = st.get("session_path")
+                if sess_path and sess_path in self.sc_sessions:
+                    self._stop_sc_session(sess_path)
+                else:
+                    self._stop_stream(st_path)
 
     # --- DisplayConfig ---
     def _handle_dc_method(self, conn, sender, path, iface, method, params, invocation):
         if method == "GetCurrentState":
             try:
+                self._prune_stale_streams("display-query")
                 monitors_list = get_cosmic_monitors()
+                # When advertising scale=1.0 for fractional-scaled multi-monitor layouts,
+                # lay monitors out in contiguous physical coordinates so regions never overlap.
+                sorted_mons = sorted(monitors_list, key=lambda m: (int(m.get("x", 0)), int(m.get("y", 0))))
+                next_x = 0
+                physical_positions: dict[str, tuple[int, int]] = {}
+                for idx, m in enumerate(sorted_mons):
+                    name = m.get("name", f"MONITOR-{idx}")
+                    w = int(m.get("width", 1920))
+                    if len(sorted_mons) == 1:
+                        physical_positions[name] = (int(m.get("x", 0)), int(m.get("y", 0)))
+                    else:
+                        physical_positions[name] = (next_x, 0)
+                        next_x += w
+
                 monitors_out = []
                 logical_out = []
+                topology: list[tuple] = []
                 for idx, m in enumerate(monitors_list):
                     name = m.get("name", f"MONITOR-{idx}")
                     make = m.get("make", "Generic") or "Generic"
@@ -484,11 +543,11 @@ class MutterBridge:
                     # PipeWire buffer (physical size), and uinput abs coordinates all match 1:1
                     # without fractional-scale rounding mismatch (e.g. round(2560/1.5)*1.5 != 2560).
                     scale = 1.0
-                    x = int(m.get("x", 0))
-                    y = int(m.get("y", 0))
+                    x, y = physical_positions.get(name, (int(m.get("x", 0)), int(m.get("y", 0))))
                     transform = int(m.get("transform", 0))
                     primary = bool(m.get("primary", idx == 0))
                     mode_id = f"{w}x{h}@{hz:.3f}"
+                    topology.append((name, w, h, round(hz, 3), x, y, transform, primary))
 
                     mode_props = {
                         "is-current": GLib.Variant("b", True),
@@ -503,6 +562,20 @@ class MutterBridge:
                     spec = (name, make, model, serial)
                     monitors_out.append((spec, modes, mon_props))
                     logical_out.append((x, y, scale, transform, primary, [spec], {}))
+
+                if self._last_topology is not None and topology != self._last_topology:
+                    self.serial += 1
+                    try:
+                        self.conn.emit_signal(
+                            None,
+                            "/org/gnome/Mutter/DisplayConfig",
+                            "org.gnome.Mutter.DisplayConfig",
+                            "MonitorsChanged",
+                            None,
+                        )
+                    except Exception:
+                        pass
+                self._last_topology = topology
 
                 global_props = {
                     "layout-mode": GLib.Variant("u", 1),
@@ -531,7 +604,7 @@ class MutterBridge:
 
     def _handle_rd_method(self, conn, sender, path, iface, method, params, invocation):
         if method == "CreateSession":
-            self._arm_wake_keepalive(45.0)
+            self._prune_stale_streams("rd-create-session")
             self._logged_abs = False
             nid = self._next_id()
             sess_path = f"/org/gnome/Mutter/RemoteDesktop/Session/u{nid}"

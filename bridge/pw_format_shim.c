@@ -172,13 +172,17 @@ static pw_stream_connect_fn real_pw_stream_connect = NULL;
 static pw_stream_update_params_fn real_pw_stream_update_params = NULL;
 
 static dlsym_fn get_real_dlsym(void) {
-    if (!real_dlsym) {
-        real_dlsym = (dlsym_fn)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
-        if (!real_dlsym) {
-            real_dlsym = (dlsym_fn)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+    dlsym_fn fn = __atomic_load_n(&real_dlsym, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (dlsym_fn)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+        if (!fn) {
+            fn = (dlsym_fn)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+        }
+        if (fn) {
+            __atomic_store_n(&real_dlsym, fn, __ATOMIC_RELEASE);
         }
     }
-    return real_dlsym;
+    return fn;
 }
 
 int pw_stream_connect(
@@ -189,10 +193,17 @@ int pw_stream_connect(
     const struct spa_pod **params,
     uint32_t n_params
 ) {
-    pw_stream_connect_fn fn = real_pw_stream_connect;
+    pw_stream_connect_fn fn = __atomic_load_n(&real_pw_stream_connect, __ATOMIC_ACQUIRE);
     if (!fn) {
         dlsym_fn ds = get_real_dlsym();
-        if (ds) fn = (pw_stream_connect_fn)ds(RTLD_NEXT, "pw_stream_connect");
+        if (ds) {
+            fn = (pw_stream_connect_fn)ds(RTLD_NEXT, "pw_stream_connect");
+            if (fn && fn != pw_stream_connect) {
+                __atomic_store_n(&real_pw_stream_connect, fn, __ATOMIC_RELEASE);
+            } else {
+                fn = NULL;
+            }
+        }
     }
     if (!fn) return -1;
 
@@ -215,10 +226,17 @@ int pw_stream_update_params(
     const struct spa_pod **params,
     uint32_t n_params
 ) {
-    pw_stream_update_params_fn fn = real_pw_stream_update_params;
+    pw_stream_update_params_fn fn = __atomic_load_n(&real_pw_stream_update_params, __ATOMIC_ACQUIRE);
     if (!fn) {
         dlsym_fn ds = get_real_dlsym();
-        if (ds) fn = (pw_stream_update_params_fn)ds(RTLD_NEXT, "pw_stream_update_params");
+        if (ds) {
+            fn = (pw_stream_update_params_fn)ds(RTLD_NEXT, "pw_stream_update_params");
+            if (fn && fn != pw_stream_update_params) {
+                __atomic_store_n(&real_pw_stream_update_params, fn, __ATOMIC_RELEASE);
+            } else {
+                fn = NULL;
+            }
+        }
     }
     if (!fn) return -1;
 
@@ -237,13 +255,14 @@ void *dlsym(void *handle, const char *symbol) {
     if (!ds) return NULL;
 
     void *res = ds(handle, symbol);
-    if (res) {
-        if (strcmp(symbol, "pw_stream_connect") == 0) {
-            real_pw_stream_connect = (pw_stream_connect_fn)res;
+    const char *sym = symbol;
+    if (sym && res) {
+        if (strcmp(sym, "pw_stream_connect") == 0 && res != (void *)pw_stream_connect) {
+            __atomic_store_n(&real_pw_stream_connect, (pw_stream_connect_fn)res, __ATOMIC_RELEASE);
             return (void *)pw_stream_connect;
         }
-        if (strcmp(symbol, "pw_stream_update_params") == 0) {
-            real_pw_stream_update_params = (pw_stream_update_params_fn)res;
+        if (strcmp(sym, "pw_stream_update_params") == 0 && res != (void *)pw_stream_update_params) {
+            __atomic_store_n(&real_pw_stream_update_params, (pw_stream_update_params_fn)res, __ATOMIC_RELEASE);
             return (void *)pw_stream_update_params;
         }
     }
