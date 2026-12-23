@@ -10,16 +10,20 @@ Exposes:
 Screen capture is delegated to org.freedesktop.impl.portal.desktop.cosmic (unattended
 via COSMIC v1 restore_data). Input injection uses /dev/uinput directly.
 """
+import array
+import json
 import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
 import uuid
 import warnings
+import xml.etree.ElementTree as ET
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -390,12 +394,176 @@ class PortalScreenCastSession:
                     None,
                     None,
                     Gio.DBusCallFlags.NONE,
-                    3000,
+                    1500,
                     None,
                 )
             except Exception:
                 pass
             self.portal_session_handle = None
+
+
+class WaylandOutputWatcher:
+    """Zero-dependency pure-Python Wayland wl_registry watcher for wl_output hotplug."""
+
+    def __init__(self, on_hotplug) -> None:
+        self.on_hotplug = on_hotplug
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        wl_disp = os.environ.get("WAYLAND_DISPLAY", "wayland-1")
+        if not wl_disp or wl_disp == "wayland-uuyc":
+            wl_disp = "wayland-1"
+        self.sock_path = wl_disp if os.path.isabs(wl_disp) else os.path.join(runtime_dir, wl_disp)
+        self.outputs: dict[int, int] = {}
+        self._sock: socket.socket | None = None
+        self._source_id = 0
+        self._reconnect_id = 0
+        self._buf = b""
+        self._initial_sync_done = False
+        self._closed = False
+        self._connect()
+
+    def _connect(self) -> None:
+        if self._closed:
+            return
+        self._cleanup_socket()
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(self.sock_path)
+            # wl_display(1).get_registry(op=1, new_id=2) + wl_display(1).sync(op=0, new_id=3)
+            sock.sendall(
+                struct.pack("<III", 1, (12 << 16) | 1, 2)
+                + struct.pack("<III", 1, (12 << 16) | 0, 3)
+            )
+            sock.setblocking(False)
+            self._sock = sock
+            self._buf = b""
+            self._initial_sync_done = False
+            self.outputs.clear()
+            self._source_id = GLib.unix_fd_add_full(
+                GLib.PRIORITY_DEFAULT,
+                sock.fileno(),
+                GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
+                self._on_fd,
+            )
+        except OSError as e:
+            log(f"Wayland registry watcher connect failed ({self.sock_path}): {e}")
+            self._cleanup_socket()
+            self._schedule_reconnect()
+
+    def _cleanup_socket(self) -> None:
+        if self._source_id:
+            try:
+                GLib.source_remove(self._source_id)
+            except Exception:
+                pass
+            self._source_id = 0
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def _schedule_reconnect(self) -> None:
+        if self._closed or self._reconnect_id:
+            return
+        self._reconnect_id = GLib.timeout_add_seconds(3, self._reconnect_tick)
+
+    def _reconnect_tick(self) -> bool:
+        self._reconnect_id = 0
+        if not self._closed:
+            self._connect()
+        return False
+
+    def _on_fd(self, _fd: int, cond: GLib.IOCondition) -> bool:
+        if self._closed or self._sock is None:
+            self._source_id = 0
+            return False
+        if cond & (GLib.IOCondition.HUP | GLib.IOCondition.ERR):
+            log("Wayland registry watcher disconnected (HUP/ERR); scheduling reconnect")
+            self._source_id = 0
+            self._cleanup_socket()
+            self._schedule_reconnect()
+            return False
+        try:
+            while True:
+                try:
+                    data, ancdata, _flags, _addr = self._sock.recvmsg(4096, 64)
+                except BlockingIOError:
+                    break
+                for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                    if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                        fds = array.array("i")
+                        fds.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+                        for rfd in fds:
+                            try:
+                                os.close(rfd)
+                            except OSError:
+                                pass
+                if not data:
+                    log("Wayland registry watcher reached EOF; scheduling reconnect")
+                    self._source_id = 0
+                    self._cleanup_socket()
+                    self._schedule_reconnect()
+                    return False
+                self._buf += data
+                self._parse_messages()
+        except OSError as e:
+            log(f"Wayland registry watcher read error: {e}; scheduling reconnect")
+            self._source_id = 0
+            self._cleanup_socket()
+            self._schedule_reconnect()
+            return False
+        return True
+
+    def _parse_messages(self) -> None:
+        while len(self._buf) >= 8:
+            oid, size_op = struct.unpack_from("<II", self._buf, 0)
+            size = size_op >> 16
+            op = size_op & 0xFFFF
+            if size < 8:
+                log(f"Wayland registry watcher invalid message size={size}; resetting")
+                self._buf = b""
+                return
+            if len(self._buf) < size:
+                break
+            payload = self._buf[8:size]
+            self._buf = self._buf[size:]
+            if oid == 3 and op == 0:
+                self._initial_sync_done = True
+                log(f"Wayland registry watcher ready: outputs={sorted(self.outputs.keys())} ({self.sock_path})")
+            elif oid == 2 and op == 0:  # wl_registry.global
+                if len(payload) < 8:
+                    continue
+                name, slen = struct.unpack_from("<II", payload, 0)
+                if 8 + slen > len(payload):
+                    continue
+                iface = payload[8 : 8 + max(0, slen - 1)].decode("utf-8", "replace")
+                pad = (slen + 3) & ~3
+                if 8 + pad + 4 > len(payload):
+                    continue
+                (ver,) = struct.unpack_from("<I", payload, 8 + pad)
+                if iface == "wl_output":
+                    self.outputs[name] = ver
+                    if self._initial_sync_done:
+                        self.on_hotplug(f"wl_output-added:{name}")
+            elif oid == 2 and op == 1:  # wl_registry.global_remove
+                if len(payload) < 4:
+                    continue
+                (name,) = struct.unpack_from("<I", payload, 0)
+                if name in self.outputs:
+                    self.outputs.pop(name, None)
+                    if self._initial_sync_done:
+                        self.on_hotplug(f"wl_output-removed:{name}")
+
+    def close(self) -> None:
+        self._closed = True
+        if self._reconnect_id:
+            try:
+                GLib.source_remove(self._reconnect_id)
+            except Exception:
+                pass
+            self._reconnect_id = 0
+        self._cleanup_socket()
 
 
 class MutterBridge:
@@ -413,6 +581,16 @@ class MutterBridge:
         self._logged_abs = False
         self._last_topology: list[tuple] | None = None
         self._portal_watch_id = 0
+        self._idle_reap_sec = float(os.environ.get("UUYC_BRIDGE_IDLE_REAP_SEC", "15"))
+        self._last_health_check_at = 0.0
+        self._last_portal_restart_at = 0.0
+        self._pw_timeout_streak = 0
+        self._wedged_running_counts: dict[int, int] = {}
+        self._wedged_link_counts: dict[int, int] = {}
+        self._pending_health_checks = 1
+        self._shutting_down = False
+        self._watchdog_id = 0
+        self._wl_watcher: WaylandOutputWatcher | None = None
 
         self.dc_info = Gio.DBusNodeInfo.new_for_xml(DISPLAY_CONFIG_XML).interfaces[0]
         self.rd_info = Gio.DBusNodeInfo.new_for_xml(REMOTE_DESKTOP_XML).interfaces[0]
@@ -423,6 +601,9 @@ class MutterBridge:
 
         self._register_root_objects()
         self._watch_portal_owner()
+        self._sweep_orphan_portal_sessions("bridge-startup")
+        self._wl_watcher = WaylandOutputWatcher(self._on_wayland_output_hotplug)
+        self._watchdog_id = GLib.timeout_add_seconds(3, self._watchdog_tick)
 
     def _register_root_objects(self) -> None:
         self.conn.register_object(
@@ -468,20 +649,253 @@ class MutterBridge:
             _on_owner_changed,
         )
 
-    @staticmethod
-    def _is_pipewire_node_alive(node_id: int | None) -> bool:
-        if node_id is None:
-            return True
+    def _sweep_orphan_portal_sessions(self, reason: str) -> None:
         try:
-            rc = subprocess.call(
-                ["pw-cli", "info", str(int(node_id))],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2,
+            res = self.conn.call_sync(
+                PortalScreenCastSession.IMPL_BUS,
+                "/org/freedesktop/portal/desktop/session",
+                "org.freedesktop.DBus.Introspectable",
+                "Introspect",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
             )
-            return rc == 0
+            (xml_str,) = res.unpack()
+            root = ET.fromstring(xml_str)
         except Exception:
+            return
+
+        tracked = {
+            st["portal"].portal_session_handle
+            for st in self.sc_streams.values()
+            if st.get("portal") and st["portal"].portal_session_handle
+        }
+        for node in root.findall("node"):
+            name = node.attrib.get("name", "")
+            if not name.startswith("uuyc_"):
+                continue
+            p = f"/org/freedesktop/portal/desktop/session/{name}"
+            if p in tracked:
+                continue
+            log(f"Closing orphaned portal session {p} ({reason})")
+            try:
+                self.conn.call_sync(
+                    PortalScreenCastSession.IMPL_BUS,
+                    p,
+                    "org.freedesktop.impl.portal.Session",
+                    "Close",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+            except Exception:
+                pass
+
+    def _emit_monitors_changed(self, reason: str) -> None:
+        self.serial += 1
+        self._last_topology = None
+        try:
+            self.conn.emit_signal(
+                None,
+                "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig",
+                "MonitorsChanged",
+                None,
+            )
+            log(f"Emitted MonitorsChanged (serial={self.serial}, reason={reason})")
+        except Exception as e:
+            log(f"Failed to emit MonitorsChanged ({reason}): {e}")
+
+    def _on_wayland_output_hotplug(self, detail: str) -> None:
+        if self._shutting_down:
+            return
+        log(f"Wayland output hotplug ({detail}); invalidating sessions and notifying uuyc_server")
+        self.invalidate_all_sessions(detail)
+        self._emit_monitors_changed(detail)
+        self._pending_health_checks = max(self._pending_health_checks, 2)
+        GLib.timeout_add(
+            700,
+            lambda: ((not self._shutting_down) and self._emit_monitors_changed(f"{detail}-settled"), False)[1],
+        )
+
+    def _restart_wedged_portal(self, reason: str) -> bool:
+        now = time.monotonic()
+        if now - self._last_portal_restart_at < 30.0:
+            return False
+        self._last_portal_restart_at = now
+        self._pw_timeout_streak = 0
+        self._wedged_running_counts.clear()
+        self._wedged_link_counts.clear()
+        log(
+            f"WARNING: Detected wedged xdg-desktop-portal-cosmic ({reason}); "
+            "restarting org.freedesktop.impl.portal.desktop.cosmic.service"
+        )
+        self.invalidate_all_sessions(f"portal-wedged:{reason}")
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "restart", "org.freedesktop.impl.portal.desktop.cosmic.service"],
+                timeout=10,
+                check=False,
+            )
+        except Exception as e:
+            log(f"Failed to restart org.freedesktop.impl.portal.desktop.cosmic.service: {e}")
+        self._emit_monitors_changed("portal-restarted")
+        return True
+
+    @staticmethod
+    def _query_pipewire_graph() -> tuple[dict[int, dict], dict[int, list[dict]]] | None:
+        try:
+            out = subprocess.check_output(
+                ["pw-dump"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=2.5,
+            )
+        except subprocess.TimeoutExpired:
+            raise
+        except Exception:
+            return None
+        try:
+            objs = json.loads(out)
+        except Exception:
+            return None
+        nodes: dict[int, dict] = {}
+        links_by_out: dict[int, list[dict]] = {}
+        for o in objs:
+            otype = o.get("type", "")
+            oid = o.get("id")
+            if oid is None:
+                continue
+            info = o.get("info") or {}
+            if otype == "PipeWire:Interface:Node":
+                props = info.get("props") or {}
+                nodes[int(oid)] = {
+                    "state": info.get("state"),
+                    "name": props.get("node.name"),
+                }
+            elif otype == "PipeWire:Interface:Link":
+                out_nid = info.get("output-node-id")
+                if out_nid is None:
+                    continue
+                links_by_out.setdefault(int(out_nid), []).append(
+                    {
+                        "id": int(oid),
+                        "state": info.get("state"),
+                        "in_node": info.get("input-node-id"),
+                    }
+                )
+        return nodes, links_by_out
+
+    def _check_pipewire_health(self, reason: str, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_health_check_at < 2.0:
+            return
+        self._last_health_check_at = now
+        try:
+            graph = self._query_pipewire_graph()
+        except subprocess.TimeoutExpired:
+            self._pw_timeout_streak += 1
+            if self._pw_timeout_streak >= 2:
+                self._restart_wedged_portal(f"pw-dump-timeout:{reason}")
+            return
+        self._pw_timeout_streak = 0
+        if graph is None:
+            return
+        nodes, links_by_out = graph
+
+        # Check 1: cosmic-screencast nodes stuck in 'running' with 0 links
+        seen_wedged_nodes: set[int] = set()
+        for nid, ninfo in nodes.items():
+            if ninfo.get("name") == "cosmic-screencast":
+                nlinks = links_by_out.get(nid, [])
+                if ninfo.get("state") == "running" and len(nlinks) == 0:
+                    seen_wedged_nodes.add(nid)
+                    cnt = self._wedged_running_counts.get(nid, 0) + 1
+                    self._wedged_running_counts[nid] = cnt
+                    if cnt >= 2:
+                        self._restart_wedged_portal(f"node-{nid}-running-with-0-links")
+                        return
+        for k in list(self._wedged_running_counts.keys()):
+            if k not in seen_wedged_nodes:
+                self._wedged_running_counts.pop(k, None)
+
+        # Check 2: PipeWire links stuck in 'init' on cosmic-screencast
+        seen_init_links: set[int] = set()
+        for nid, ninfo in nodes.items():
+            if ninfo.get("name") == "cosmic-screencast":
+                for lk in links_by_out.get(nid, []):
+                    if lk.get("state") == "init":
+                        lid = int(lk["id"])
+                        seen_init_links.add(lid)
+                        cnt = self._wedged_link_counts.get(lid, 0) + 1
+                        self._wedged_link_counts[lid] = cnt
+                        if cnt >= 2:
+                            self._restart_wedged_portal(f"link-{lid}-stuck-in-init-on-node-{nid}")
+                            return
+        for k in list(self._wedged_link_counts.keys()):
+            if k not in seen_init_links:
+                self._wedged_link_counts.pop(k, None)
+
+        # Check 3: Tracked sc_streams liveness & idle consumer reaping
+        for st_path, st in list(self.sc_streams.items()):
+            nid = st.get("node_id")
+            created_at = st.get("created_at", now)
+            if nid is None:
+                if st.get("started") and (now - created_at) >= 15.0:
+                    log(f"Stream {st_path} failed to produce PipeWire node within 15s; invalidating")
+                    self.invalidate_all_sessions("stream-start-timeout")
+                    return
+                continue
+            if nid not in nodes:
+                log(f"PipeWire node {nid} disappeared ({reason}); invalidating cached sessions")
+                self.invalidate_all_sessions(f"node-{nid}-disappeared")
+                return
+            healthy_links = [lk for lk in links_by_out.get(nid, []) if lk.get("state") not in ("error",)]
+            if healthy_links:
+                st["ever_linked"] = True
+                st["unlinked_since"] = None
+            else:
+                if st.get("unlinked_since") is None:
+                    st["unlinked_since"] = now
+                unlinked_for = now - st["unlinked_since"]
+                input_idle = (now - self._last_input_at) if self._last_input_at > 0 else 999999.0
+                age = now - created_at
+                if self._idle_reap_sec > 0:
+                    if (
+                        st.get("ever_linked")
+                        and unlinked_for >= self._idle_reap_sec
+                        and input_idle >= self._idle_reap_sec
+                    ) or (
+                        not st.get("ever_linked")
+                        and age >= max(30.0, self._idle_reap_sec * 2)
+                        and input_idle >= self._idle_reap_sec
+                    ):
+                        log(
+                            f"Stream {st_path} (node {nid}) idle without consumer for {unlinked_for:.1f}s; "
+                            "closing session so monitor hotplug cannot wedge portal"
+                        )
+                        self.invalidate_all_sessions("idle-no-consumer")
+                        self._sweep_orphan_portal_sessions("post-idle-reap")
+                        return
+
+    def _watchdog_tick(self) -> bool:
+        if self._shutting_down:
+            return False
+        if (
+            not self.sc_streams
+            and self._pending_health_checks <= 0
+            and not self._wedged_running_counts
+            and not self._wedged_link_counts
+        ):
             return True
+        if self._pending_health_checks > 0:
+            self._pending_health_checks -= 1
+        self._check_pipewire_health("watchdog", force=True)
+        return True
 
     def invalidate_all_sessions(self, reason: str) -> None:
         if not self.rd_sessions and not self.sc_sessions and not self.sc_streams:
@@ -495,24 +909,34 @@ class MutterBridge:
             self._close_rd_session(rd_path)
 
     def _prune_stale_streams(self, reason: str) -> None:
-        for st_path in list(self.sc_streams.keys()):
-            st = self.sc_streams.get(st_path)
-            if not st:
-                continue
-            node_id = st.get("node_id")
-            if node_id is not None and not self._is_pipewire_node_alive(node_id):
-                log(f"PipeWire node {node_id} disappeared ({reason}); closing stale stream {st_path}")
-                sess_path = st.get("session_path")
-                if sess_path and sess_path in self.sc_sessions:
-                    self._stop_sc_session(sess_path)
-                else:
-                    self._stop_stream(st_path)
+        self._check_pipewire_health(reason)
+
+    def shutdown(self) -> None:
+        self._shutting_down = True
+        if self._watchdog_id:
+            try:
+                GLib.source_remove(self._watchdog_id)
+            except Exception:
+                pass
+            self._watchdog_id = 0
+        if self._portal_watch_id:
+            try:
+                self.conn.signal_unsubscribe(self._portal_watch_id)
+            except Exception:
+                pass
+            self._portal_watch_id = 0
+        if self._wl_watcher is not None:
+            self._wl_watcher.close()
+            self._wl_watcher = None
+        self.invalidate_all_sessions("bridge-shutdown")
 
     # --- DisplayConfig ---
     def _handle_dc_method(self, conn, sender, path, iface, method, params, invocation):
         if method == "GetCurrentState":
             try:
                 self._prune_stale_streams("display-query")
+                if self.sc_streams:
+                    self.uinput.nudge_wake()
                 monitors_list = get_cosmic_monitors()
                 # When advertising scale=1.0 for fractional-scaled multi-monitor layouts,
                 # lay monitors out in contiguous physical coordinates so regions never overlap.
@@ -796,6 +1220,9 @@ class MutterBridge:
                 "portal": None,
                 "started": False,
                 "node_id": None,
+                "created_at": time.monotonic(),
+                "ever_linked": False,
+                "unlinked_since": None,
             }
             sess["streams"].append(stream_path)
             invocation.return_value(GLib.Variant("(o)", (stream_path,)))
@@ -932,7 +1359,7 @@ def main() -> None:
     wl_srv, wl_path = start_wayland_identity_socket()
     uinput = UInputController(logger=log)
     conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-    MutterBridge(conn, uinput)
+    bridge = MutterBridge(conn, uinput)
 
     owned = []
     for name in (
@@ -959,6 +1386,7 @@ def main() -> None:
     try:
         loop.run()
     finally:
+        bridge.shutdown()
         for oid in owned:
             Gio.bus_unown_name(oid)
         try:
